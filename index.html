@@ -1,0 +1,1024 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Castles & Chaos — Eclipse Run (Group Battles + Auto AI)</title>
+<!-- React 18 + Babel UMD -->
+<script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<!-- Tailwind (CDN) -->
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body.modal-open { overflow: hidden; }
+
+  /* Ring board */
+  .board-ring { position: relative; width: min(92vw, 620px); aspect-ratio: 1/1; margin-inline:auto; }
+  .board-bg { position:absolute; inset:0; border-radius:50%;
+    background: radial-gradient(circle at 50% 50%, rgba(23,16,48,.95) 0%, rgba(14,10,29,.95) 50%, rgba(9,7,18,.92) 100%);
+    box-shadow: 0 0 0 2px rgba(147,51,234,.25) inset, 0 0 96px rgba(16,185,129,.18) inset;
+  }
+  .board-track { position:absolute; inset:7%; border-radius:50%; outline:6px dashed rgba(147,51,234,.35); outline-offset:-12px; }
+
+  .tile-dot { position:absolute; width:46px; height:46px; border-radius:50%; display:flex; align-items:center; justify-content:center;
+    font-size:12px; background:#3b0764; border:1px solid #581c87; color:#a7f3d0; transform: translate(-50%, -50%);
+  }
+  .tile-dot[data-trap="true"]{ background:#4c1d95; border-color:#7e22ce; box-shadow:0 0 0 2px rgba(147,51,234,.35) inset; }
+  .tile-idx{ position:absolute; top:-10px; left:50%; transform:translateX(-50%); font-size:10px; opacity:.7; color:#c7d2fe; }
+
+  .token{ position:absolute; width:28px; height:28px; border-radius:9999px; display:flex; align-items:center; justify-content:center;
+    font-weight:700; font-size:11px; color:#021; background:#34d399; border:2px solid #16a34a; transform: translate(-50%, -50%);
+    transition: top .35s cubic-bezier(.2,.8,.2,1), left .35s cubic-bezier(.2,.8,.2,1);
+  }
+  .token.p1{ box-shadow:0 0 0 2px rgba(16,185,129,.4), 0 0 12px rgba(16,185,129,.35); }
+  .token.p2{ background:#60a5fa; border-color:#3b82f6; color:#031; }
+  .token.p3{ background:#fbbf24; border-color:#f59e0b; color:#201; }
+  .token.p4{ background:#f472b6; border-color:#ec4899; color:#301; }
+
+  .monster { position:absolute; width:28px; height:28px; border-radius:8px; background:#1f2937; border:1px solid #374151;
+    display:flex; align-items:center; justify-content:center; font-size:16px; color:#fca5a5; transform: translate(-50%, -50%);
+  }
+  .shop { position:absolute; width:38px; height:38px; border-radius:50%; background:#064e3b; border:2px solid #10b981;
+    display:flex; align-items:center; justify-content:center; color:#d1fae5; transform: translate(-50%, -50%); font-size:14px; }
+
+  /* Battle theatrics */
+  .pulse { animation: pulse 0.7s ease; }
+  @keyframes pulse { 0%{transform:scale(1)} 40%{transform:scale(1.05)} 100%{transform:scale(1)} }
+  .pop { animation: pop .45s ease; }
+  @keyframes pop { 0%{transform:translateY(8px); opacity:0} 100%{transform:translateY(0); opacity:1} }
+</style>
+</head>
+<body class="bg-slate-950 text-slate-100">
+<div id="root"></div>
+
+<script type="text/babel">
+/* ============================================================
+   Castles & Chaos — Eclipse Run (Group Battles + Auto AI)
+   - Easier win tuning, more healing, party vs monster battles
+   - Single Shop tile at 0; random item drops while adventuring
+   - Monsters spawn & MOVE based on Blood Moon phases
+   - Autoroll / Auto AI (per-player + Auto All); HP-weighted priorities
+   - Theatrical, timed auto-battles (watch-only)
+   ============================================================ */
+
+const TILES = 20;
+const SHOP_TILE = 0;
+const BASE_MAX_HP = 36;      // easier survivability
+const START_GOLD = 7;
+const RANDOM_DROP_CHANCE = 0.25; // 25% chance to find an item on move
+const classList = ['Wizard','Thief','Warrior','Archer','Cleric'];
+
+function ri(min,max){ return Math.floor(Math.random()*(max-min+1))+min; }
+function clamp(v,lo,hi){ return Math.max(lo, Math.min(hi, v)); }
+const pct = (a,b)=> b<=0?0:Math.round((a/b)*100);
+
+/* Blood-moon phases (affects monster spawn, move, and enrage) */
+const Eclipse = [
+  {name:'Daylight', emoji:'☀️', monsterSpawn:0.12, moveChance:0.25, enrage:0},
+  {name:'Twilight', emoji:'🌓', monsterSpawn:0.22, moveChance:0.45, enrage:1},
+  {name:'Eclipse',  emoji:'🌑', monsterSpawn:0.32, moveChance:0.65, enrage:2},
+  {name:'Blood Moon', emoji:'🔴', monsterSpawn:0.45, moveChance:0.85, enrage:3},
+];
+
+/* Traps (Spring fixed: no recursion) */
+const TRAPS = {
+  5:  { icon:'🗡️', name:'Spikes',  apply:(ctx,pid)=>{ const e=ctx.getEclipse().enrage; ctx.damage(pid, 3+e, 'Spikes'); } },
+  10: { icon:'🧾', name:'Tax Pit', apply:(ctx,pid)=>{ ctx.gold(pid, -3); ctx.log('🧾 Tax Pit! Pay 3g.'); } },
+  15: { icon:'🌀', name:'Spring',  apply:(ctx,pid)=>{ ctx.move(pid, -3, {applyTile:false}); ctx.log('🌀 Spring! Bounce back 3.'); } },
+};
+
+/* Monsters (board pieces) */
+const MONSTER_TYPES = [
+  {name:'Goblin',   emoji:'👺', baseHP:12, baseDMG:3, reward:5},
+  {name:'Wolf',     emoji:'🐺', baseHP:14, baseDMG:3, reward:6},
+  {name:'Wraith',   emoji:'👻', baseHP:16, baseDMG:4, reward:7},
+  {name:'Serpent',  emoji:'🐍', baseHP:18, baseDMG:4, reward:8},
+  {name:'Ogre',     emoji:'👹', baseHP:22, baseDMG:5, reward:10},
+];
+function scaleMonster(type, level, round){
+  return {
+    hp: type.baseHP + level*3 + Math.floor(round/4),
+    dmg: type.baseDMG + Math.floor(level/2),
+    reward: type.reward + Math.floor(level/2)
+  };
+}
+
+/* Items — also used for random drops */
+const ItemPool = [
+  {id:'salve',  name:'Restorative Salve', cost:3,  text:'+6 HP',               use:(ctx,p)=>{ ctx.heal(p,6); ctx.log('🍵 +6 HP.'); }},
+  {id:'aegis',  name:'Aegis Shield',      cost:7,  text:'+6 Shield',           use:(ctx,p)=>{ ctx.addShield(p,6); ctx.log('🛡️ +6 shield.'); }},
+  {id:'bomb',   name:'Beast Bomb',        cost:9,  text:'Deal 6 to monster',   use:(ctx,p)=>{ if(!ctx.inRaid()) { ctx.log('💣 Save it for a battle.'); return; } ctx.raidHitMonster(6, `${ctx.nameOf(p)} throws a bomb!`); }},
+  {id:'snare',  name:'Snaring Net',       cost:7,  text:'-2 monster dmg (raid)', use:(ctx,p)=>{ if(!ctx.inRaid()){ ctx.log('🕸️ Use during battle.'); return; } ctx.raidDebuff(2); ctx.log('🕸️ Monster snared: -2 dmg this battle.'); }},
+  {id:'blink',  name:'Blink Boots',       cost:8,  text:'Move +4 (no traps)',  use:(ctx,p)=>{ ctx.move(p,+4,{applyTile:false}); ctx.log('🥾 Blink +4 (no traps).'); }},
+  {id:'elixir', name:'Party Elixir',      cost:10, text:'All heroes +3 HP',    use:(ctx,p)=>{ ctx.healParty(3); ctx.log('🧪 Party heals +3.'); }},
+  {id:'phoenix',name:'Phoenix Feather',   cost:12, text:'Auto-revive at 6 HP', use:(ctx,p)=>{ ctx.revToken(p); ctx.log('🔥 A Phoenix watches over you.'); }},
+];
+
+/* Chaos deck (kept lightweight for pace) */
+const Chaos = [
+  {id:'gold',  title:'Gold Rain', text:'+4g.', effect:(ctx,p)=>{ ctx.gold(p,+4); ctx.log('💰 Gold Rain +4g.'); }},
+  {id:'warp',  title:'Time Warp', text:'Take another turn.', effect:(ctx,p)=>{ ctx.log('⏱️ Time bends — extra turn!'); }},
+  {id:'forge', title:'Forge Find', text:'Free random item.', effect:(ctx,p)=>{ const it = pick(ItemPool); ctx.giveItem(p, {...it, uid:`${it.id}-free-${Date.now()}`, free:true}); ctx.log(`🛠️ Free ${it.name}.`); }},
+  {id:'balth', title:'Balthazar',  text:'All others take 2.', effect:(ctx,p)=>{ ctx.get().roster.forEach(x=>{ if(x.id!==p && x.alive) ctx.damage(x.id,2,'Balthazar'); }); ctx.log('😱 Balthazar screams!'); }},
+];
+
+function pick(arr){ return arr[ri(0, arr.length-1)]; }
+
+/* ========================= App ========================= */
+function App(){
+  const [stage, setStage] = React.useState('title'); // title | lobby | play
+  const [showRules, setShowRules] = React.useState(false);
+  const [autoAll, setAutoAll] = React.useState(false);
+
+  const [settings, setSettings] = React.useState({
+    victory:'portal', crownGold: 28, lapTarget: 8, // a bit easier than 10
+  });
+
+  const [players, setPlayers] = React.useState([
+    {id:1, name:'Player 1', cls:'Warrior', auto:false},
+    {id:2, name:'Player 2', cls:'Wizard',  auto:false},
+  ]);
+
+  const [G, setG] = React.useState(null);
+  const [wizInit, setWizInit] = React.useState(false);
+
+  /* ---------------- Start / Reset ---------------- */
+  function startGame(){
+    const roster = players.slice(0,4).map((p,idx)=>{
+      const base = {
+        id:p.id, name:p.name.trim()||`Player ${idx+1}`, cls:p.cls||'Warrior',
+        pos:0, laps:0, gold:START_GOLD, maxHP:BASE_MAX_HP, hp:BASE_MAX_HP,
+        inv:[], alive:true, shield:0, archerShots:0, auto: !!p.auto, reviveToken:false
+      };
+      if(base.cls==='Warrior'){ base.maxHP += 4; base.hp = base.maxHP; }
+      if(base.cls==='Archer'){ base.archerShots=1; }
+      return base;
+    });
+
+    setG({
+      started:true, portalOpen:false, boss:null,
+      raid:null, // group battle state
+      monsters:[], // board monsters
+      round:1, turn:0, rolled:null, rerollUsedForTurn:null,
+      eclipse:{level:0, roundsInPhase:0, roundsPerPhase:4},
+      log:['Game started!'],
+      roster,
+      shopVisit:null // {playerId}
+    });
+    setWizInit(false);
+    setStage('play');
+  }
+  function reset(){ setStage('title'); setG(null); setWizInit(false); setAutoAll(false); }
+
+  /* ---------------- Context ---------------- */
+  const ctx = {
+    get: ()=>G,
+    set: setG,
+    nameOf:(pid)=> (G?.roster?.find(p=>p.id===pid)?.name || 'Unknown'),
+    log: (m)=> setG(g=>({...g, log:[...g.log, m]})),
+    getEclipse: ()=> Eclipse[G?.eclipse?.level || 0],
+    damage: (pid, amount, src='')=>{
+      setG(g=>{
+        const r = g.roster.map(p=>{
+          if(p.id!==pid || !p.alive) return p;
+          let dmg = Math.max(0, amount);
+          if(p.shield>0){
+            const abs = Math.min(p.shield, dmg);
+            p = {...p, shield:p.shield-abs}; dmg -= abs;
+            if(abs>0) g.log.push(`🛡️ ${p.name}'s shield absorbs ${abs}.`);
+          }
+          const hp = clamp(p.hp - dmg, 0, p.maxHP);
+          return {...p, hp, alive: hp>0};
+        });
+        const me = r.find(p=>p.id===pid);
+        if(me && !me.alive) g.log.push(`💀 ${me.name} falls${src?` to ${src}`:''}!`);
+        return {...g, roster:r};
+      });
+    },
+    heal: (pid, amt)=> setG(g=>({...g, roster:g.roster.map(p=>p.id===pid?{...p, hp:clamp(p.hp+amt,0,p.maxHP)}:p)})),
+    healParty: (amt)=> setG(g=>({...g, roster:g.roster.map(p=>p.alive?{...p, hp:clamp(p.hp+amt,0,p.maxHP)}:p)})),
+    gold: (pid, d)=> setG(g=>({...g, roster:g.roster.map(p=>p.id===pid?{...p, gold:Math.max(0,p.gold+d)}:p)})),
+    addShield: (pid, s)=> setG(g=>({...g, roster:g.roster.map(p=>p.id===pid?{...p, shield:p.shield+s}:p)})),
+    giveItem: (pid, it)=> setG(g=>({...g, roster:g.roster.map(p=>p.id===pid?{...p, inv:[...p.inv, it]}:p)})),
+    consumeItem: (pid, uid)=> setG(g=>({...g, roster:g.roster.map(p=>p.id===pid?{...p, inv:p.inv.filter(i=>i.uid!==uid)}:p)})),
+    revToken:(pid)=> setG(g=>({...g, roster:g.roster.map(p=>p.id===pid?{...p, reviveToken:true}:p)})),
+    move: (pid, steps, opts={applyTile:true})=>{
+      setG(g=>{
+        const r = g.roster.map(p=>{
+          if(p.id!==pid || !p.alive) return p;
+          const raw = p.pos + steps;
+          const newPos = ((raw%TILES)+TILES)%TILES;
+          const lapGain = raw>=TILES ? Math.floor(raw/TILES) : 0;
+          let next = {...p, pos:newPos, laps:p.laps+lapGain};
+          if(lapGain>0){
+            g.log.push(`🏁 ${p.name} completes a lap (${next.laps}). +4g!`);
+            next.gold += 4;
+            if(next.cls==='Cleric'){ next.hp = clamp(next.hp+2,0,next.maxHP); g.log.push(`✝️ ${p.name} heals +2.`); }
+            if(next.cls==='Archer'){ next.archerShots=1; g.log.push(`🏹 ${p.name} readies a shot.`); }
+            if(next.laps>=settings.lapTarget && !g.portalOpen){
+              g.portalOpen = true; g.log.push('🌀 A portal opens to the Boss realm!');
+            }
+          }
+          return next;
+        });
+        return {...g, roster:r};
+      });
+      if(opts.applyTile) afterMovement(pid);
+    },
+
+    /* ---- Raid helpers (group battle) ---- */
+    inRaid: ()=> !!(G && G.raid),
+    raidHitMonster: (d, text)=> setG(g=>({...g, raid: g.raid?{...g.raid, monsterHP: Math.max(0,g.raid.monsterHP-d), flashes:[...g.raid.flashes, {type:'hitM', text}]}:g.raid })),
+    raidHeal: (pid, amt)=> setG(g=>({...g, raid: g.raid?{...g.raid, partyHP: {...g.raid.partyHP, [pid]: clamp(g.raid.partyHP[pid]+amt, 0, g.raid.partyMax[pid])}, flashes:[...g.raid.flashes, {type:'healP', text:`${ctx.nameOf(pid)} +${amt}`}]}:g.raid })),
+    raidDebuff: (v)=> setG(g=>({...g, raid: g.raid?{...g.raid, debuff: (g.raid.debuff||0)+v }:g.raid })),
+  };
+
+  function afterMovement(pid){
+    const g = ctx.get(); const you = g.roster.find(x=>x.id===pid);
+
+    // 1) TRAP
+    const trap = TRAPS[you.pos]; if(trap) trap.apply(ctx, pid);
+
+    // 2) Random item drop (not on shop tile)
+    if(you.pos!==SHOP_TILE && Math.random() < RANDOM_DROP_CHANCE){
+      const it = pick(ItemPool);
+      ctx.giveItem(pid, {...it, uid:`${it.id}-drop-${Date.now()}`, free:true});
+      ctx.log(`🎁 ${you.name} found ${it.name}!`);
+    }
+
+    // 3) Monster tile → start GROUP battle
+    const mon = g.monsters.find(m=>m.pos===you.pos);
+    if(mon){ startRaid(mon.id); return; }
+
+    // 4) Shop tile → visit shop
+    if(you.pos===SHOP_TILE){ setG(x=>({...x, shopVisit:{playerId:pid}})); }
+  }
+
+  /* ---------------- Shop logic ---------------- */
+  const shopList = ItemPool; // full pool; could rotate per visit if desired
+
+  function buy(pid, item){
+    const you = ctx.get().roster.find(p=>p.id===pid);
+    if(you.gold < item.cost){ ctx.log(`${you.name} lacks gold for ${item.name}.`); return false; }
+    ctx.gold(pid, -item.cost);
+    ctx.giveItem(pid, {...item, uid:`${item.id}-${Date.now()}`});
+    ctx.log(`🛒 ${you.name} bought ${item.name} (${item.cost}g).`);
+    return true;
+  }
+
+  /* ---------------- Chaos draw ---------------- */
+  function drawChaos(pid){
+    const you = ctx.get().roster.find(p=>p.id===pid);
+    if(you.gold<2){ ctx.log('Not enough gold (2g) for CHAOS.'); return; }
+    ctx.gold(pid,-2);
+    const c = pick(Chaos);
+    ctx.log(`🃏 CHAOS: ${c.title} — ${c.text}`);
+    c.effect(ctx, pid);
+  }
+
+  /* ---------------- Monsters: spawn & move ---------------- */
+  function spawnMonstersMaybe(){
+    setG(g=>{
+      const e = Eclipse[g.eclipse.level];
+      if(g.monsters.length>=6 || Math.random()>e.monsterSpawn) return g;
+      // random empty tile (avoid shop tile to keep UX clean)
+      const occupied = new Set([SHOP_TILE, ...g.roster.filter(p=>p.alive).map(p=>p.pos), ...g.monsters.map(m=>m.pos)]);
+      const options = [...Array(TILES).keys()].filter(i=>!occupied.has(i));
+      if(!options.length) return g;
+      const pos = pick(options);
+      const base = pick(MONSTER_TYPES);
+      const scaled = scaleMonster(base, g.eclipse.level, g.round);
+      const m = { id: Date.now()+''+ri(100,999), name: base.name, emoji: base.emoji, pos, baseHP:scaled.hp, hp:scaled.hp, dmg:scaled.dmg, reward:scaled.reward };
+      g.log.push(`${m.emoji} A ${m.name} appears on tile ${pos}!`);
+      return {...g, monsters:[...g.monsters, m]};
+    });
+  }
+
+  function moveMonstersByPhase(){
+    setG(g=>{
+      const e = Eclipse[g.eclipse.level];
+      const moved = g.monsters.map(m=>{
+        if(Math.random() <= e.moveChance){
+          const step = Math.random()<0.15 ? 2 : 1; // rare leap
+          return {...m, pos: (m.pos + step) % TILES};
+        }
+        return m;
+      });
+      return {...g, monsters:moved};
+    });
+  }
+
+  /* ---------------- Group Battle (RAID) ---------------- */
+  function startRaid(monsterId){
+    const g = ctx.get();
+    const mon = g.monsters.find(m=>m.id===monsterId); if(!mon) return;
+    const party = g.roster.filter(p=>p.alive);
+    const partyHP = Object.fromEntries(party.map(p=>[p.id, p.hp]));
+    const partyMax = Object.fromEntries(party.map(p=>[p.id, p.maxHP]));
+    const enrage = Eclipse[g.eclipse.level].enrage;
+    const raid = {
+      monsterId, monsterName: mon.name, monsterEmoji: mon.emoji,
+      monsterHP: mon.hp, monsterMax: mon.baseHP, monsterDmg: mon.dmg + enrage,
+      debuff: 0, // from snares
+      party: party.map(p=>p.id), partyHP, partyMax,
+      step: 0, phase: 'players', flashes: [], speed: 420, // ms per action
+      log: [`${mon.emoji} ${mon.name} challenges the party!`]
+    };
+    setG(x=>({...x, raid}));
+    runRaidLoop();
+  }
+
+  function runRaidLoop(){
+    setTimeout(()=>{
+      setG(g=>{
+        if(!g?.raid) return g;
+        const R = {...g.raid};
+        const aliveParty = R.party.filter(pid => R.partyHP[pid]>0);
+        if(R.monsterHP<=0 || aliveParty.length===0){
+          // battle ends
+          if(R.monsterHP<=0){
+            const reward = ctx.get().monsters.find(m=>m.id===R.monsterId)?.reward || 6;
+            const roster = g.roster.map(p=> aliveParty.includes(p.id)
+              ? {...p, hp: clamp(R.partyHP[p.id],0,p.maxHP), gold: p.gold+reward}
+              : {...p, hp: clamp(R.partyHP[p.id]||p.hp,0,p.maxHP), alive: (R.partyHP[p.id]||p.hp)>0});
+            const monsters = g.monsters.filter(m=>m.id!==R.monsterId);
+            const nameList = aliveParty.map(ctx.nameOf).join(', ');
+            g.log.push(`🏆 The party defeats the ${R.monsterName}! +${reward}g to survivors: ${nameList}.`);
+            return {...g, roster, monsters, raid:null};
+          }else{
+            const roster = g.roster.map(p=> R.party.includes(p.id) ? {...p, hp: clamp(R.partyHP[p.id],0,p.maxHP), alive: R.partyHP[p.id]>0} : p);
+            g.log.push('💀 The party was wiped out...');
+            return {...g, roster, raid:null};
+          }
+        }
+
+        if(R.phase==='players'){
+          // Next hero acts
+          const actor = aliveParty[R.step % aliveParty.length];
+          const act = chooseRaidAction(actor, R, g);
+          applyRaidAction(actor, act, R, g);
+          R.step++;
+          // after last hero → monster turn
+          if((R.step % aliveParty.length)===0){ R.phase='monster'; }
+        }else{
+          // Monster attacks a random alive hero
+          const target = aliveParty[ri(0, aliveParty.length-1)];
+          const dmg = Math.max(1, R.monsterDmg - (R.debuff||0) + ri(0,1)); // small variance
+          R.partyHP[target] = Math.max(0, R.partyHP[target] - dmg);
+          R.flashes.push({type:'hitP', text:`${ctx.nameOf(target)} -${dmg}`});
+          R.log.push(`${R.monsterEmoji} ${R.monsterName} hits ${ctx.nameOf(target)} for ${dmg}.`);
+          R.phase='players';
+        }
+        return {...g, raid:R};
+      });
+      // queue next tick
+      if(ctx.get()?.raid) runRaidLoop();
+    }, ctx.get()?.raid?.speed || 450);
+  }
+
+  /* AI action during raid: HP-weighted priorities (heals > offense when low) */
+  function chooseRaidAction(pid, R, g){
+    const hp = R.partyHP[pid], mx = R.partyMax[pid];
+    const ratio = hp / mx;
+    const you = g.roster.find(p=>p.id===pid);
+    const has = (id)=> you.inv.some(i=>i.id===id);
+    // value function
+    const needHeal = ratio < 0.45;
+    const urgentHeal = ratio < 0.28;
+    if(urgentHeal && has('salve')) return {type:'use', id:'salve'};
+    if(needHeal && has('elixir')) return {type:'use', id:'elixir'};
+    if(needHeal && has('aegis') && you.shield<4) return {type:'use', id:'aegis'};
+    if(R.monsterHP>8 && has('snare') && (R.debuff||0)<2) return {type:'use', id:'snare'};
+    if(has('bomb')) return {type:'use', id:'bomb'};
+    // class specials
+    if(you.cls==='Archer' && you.archerShots>0){ return {type:'archer'}; }
+    if(you.cls==='Wizard' && you.gold>=1 && Math.random()<0.35){ return {type:'wizBoost'}; }
+    // default attack
+    return {type:'attack'};
+  }
+
+  function applyRaidAction(pid, act, R, g){
+    const you = g.roster.find(p=>p.id===pid);
+    if(act.type==='use'){
+      const it = you.inv.find(i=>i.id===act.id);
+      if(it){
+        it.use(ctx, pid);
+        ctx.consumeItem(pid, it.uid);
+        R.log.push(`🎒 ${you.name} uses ${it.name}.`);
+      }else{
+        R.log.push(`… ${you.name} fumbles (no ${act.id}).`);
+      }
+      return;
+    }
+    if(act.type==='archer'){
+      const dmg = 4 + ri(0,2);
+      R.monsterHP = Math.max(0, R.monsterHP - dmg);
+      you.archerShots = Math.max(0, (you.archerShots||0)-1);
+      R.flashes.push({type:'hitM', text:`🏹 ${you.name} -${dmg}`});
+      R.log.push(`🏹 ${you.name} snipes for ${dmg}!`);
+      return;
+    }
+    if(act.type==='wizBoost'){
+      const bonus = 2;
+      R.monsterHP = Math.max(0, R.monsterHP - (2+bonus));
+      you.gold = Math.max(0, you.gold-1);
+      R.flashes.push({type:'hitM', text:`🪄 ${you.name} -${2+bonus}`});
+      R.log.push(`🧙 ${you.name} casts Firebolt for ${2+bonus} (−1g).`);
+      return;
+    }
+    // default attack
+    const base = 3 + (you.cls==='Warrior'?1:0);
+    const dmg = base + ri(0,2);
+    R.monsterHP = Math.max(0, R.monsterHP - dmg);
+    R.flashes.push({type:'hitM', text:`⚔️ ${you.name} -${dmg}`});
+    R.log.push(`⚔️ ${you.name} hits for ${dmg}.`);
+  }
+
+  /* ---------------- Turn Flow ---------------- */
+  function currentIndex(g=G){ return g.turn % g.roster.length; }
+  function me(g=G){ return g.roster[currentIndex(g)]; }
+
+  function roll(){
+    if(!G || G.rolled!==null || G.raid || G.boss?.active) return;
+    const r = ri(1,6);
+    if(r===6){ ctx.gold(me().id,+1); ctx.log('💫 Lucky 6! +1g'); }
+    ctx.log(`${me().name} rolled a ${r}.`);
+    setG(g=>({...g, rolled:r}));
+    ctx.move(me().id, r);
+  }
+
+  function endTurn(){
+    // only end if not in battle or shop
+    const g = ctx.get();
+    if(g.raid || g.shopVisit || g.boss?.active) return;
+
+    spawnMonstersMaybe();
+    moveMonstersByPhase();
+    // eclipse meter
+    setG(g=>{
+      let {level, roundsInPhase, roundsPerPhase} = g.eclipse;
+      roundsInPhase += 1;
+      if(roundsInPhase>=roundsPerPhase && level<Eclipse.length-1){
+        level += 1; roundsInPhase = 0;
+        g.log.push(`🌘 Eclipse deepens → ${Eclipse[level].emoji} ${Eclipse[level].name}!`);
+      }
+      return {...g, eclipse:{level, roundsInPhase, roundsPerPhase}};
+    });
+
+    setG(g=>({...g,
+      turn:g.turn+1,
+      round:(g.turn+2)%g.roster.length===0 ? g.round+1 : g.round,
+      rolled:null, rerollUsedForTurn:null
+    }));
+    checkVictory();
+  }
+
+  function checkVictory(){
+    const g = ctx.get(); if(!g) return;
+    const alive = g.roster.filter(p=>p.alive);
+    if(alive.length===1){ setG(x=>({...x, winner:alive[0]})); return; }
+    if(settings.victory==='gold'){
+      const w = g.roster.find(p=>p.alive && p.gold>=settings.crownGold);
+      if(w) setG(x=>({...x, winner:w}));
+    }else if(settings.victory==='laps'){
+      const w = g.roster.find(p=>p.alive && p.laps>=settings.lapTarget);
+      if(w) setG(x=>({...x, winner:w}));
+    }
+  }
+
+  /* ---------------- Portal & Boss (unchanged flow, scaled a bit) ---------------- */
+  function enterPortal(){
+    const g=ctx.get(); const you=me();
+    if(!g.portalOpen || you.laps<settings.lapTarget){ ctx.log('The portal ignores you.'); return; }
+    const bossHP = 26 + 6*g.eclipse.level;
+    setG(x=>({...x, boss:{active:true, playerId:you.id, bossHP, playerHP:you.hp, log:[]}}));
+    ctx.log(`⚔️ ${you.name} enters the portal to face the Boss (HP ${bossHP})!`);
+  }
+  function bossAttack(){
+    setG(g=>{
+      if(!g?.boss?.active) return g;
+      const you = g.roster.find(p=>p.id===g.boss.playerId);
+      let playerRoll = ri(1,6), bossRoll = ri(1,6) + g.eclipse.level;
+      if(you.cls==='Warrior') playerRoll+=1;
+      if(you.cls==='Archer' && Math.random()<0.2){ playerRoll*=2; g.boss.log.push('🏹 Critical Volley!'); }
+      if(you.cls==='Wizard' && you.gold>=1 && Math.random()<0.15){ playerRoll+=2; you.gold-=1; g.boss.log.push('🧙 Fire Surge (+2, -1g)'); }
+      if(you.cls==='Cleric'){ g.boss.playerHP = clamp(g.boss.playerHP+1,0,you.maxHP); g.boss.log.push('✝️ Prayer (+1 HP)'); }
+      g.boss.bossHP   = Math.max(0, g.boss.bossHP   - playerRoll);
+      g.boss.playerHP = Math.max(0, g.boss.playerHP - bossRoll);
+      g.boss.log.push(`🎲 You ${playerRoll} vs Boss ${bossRoll}`);
+      if(g.boss.bossHP<=0 && g.boss.playerHP>0){ g.winner=you; g.boss.active=false; g.portalOpen=false; g.log.push(`🏆 ${you.name} slays the Boss!`); }
+      else if(g.boss.playerHP<=0 && g.boss.bossHP>0){ g.log.push(`💀 ${you.name} falls in the boss realm.`); g.boss.active=false; g.roster=g.roster.map(p=>p.id===you.id?{...p,alive:false,hp:0}:p); }
+      else if(g.boss.playerHP<=0 && g.boss.bossHP<=0){ g.boss.active=false; g.log.push('⚖️ Double KO! The portal remains...'); g.roster=g.roster.map(p=>p.id===you.id?{...p,alive:false,hp:0}:p); }
+      return {...g};
+    });
+  }
+
+  /* ---------------- Wizard free chaos after mount (one-shot) ---------------- */
+  React.useEffect(()=>{
+    if(!G || wizInit) return;
+    const w = G.roster.filter(p=>p.cls==='Wizard');
+    if(w.length){ setTimeout(()=> w.forEach(_w=> drawChaos(_w.id)), 0); }
+    setWizInit(true);
+  }, [!!G, wizInit]);
+
+  /* ---------------- Auto AI ----------------
+     - Toggle per player or Auto All
+     - If Auto Once button: do one smart turn for current player
+  --------------------------------------------------------- */
+  React.useEffect(()=>{
+    if(!G) return;
+    const you = me();
+    const shouldAuto = (autoAll || you.auto);
+    if(!shouldAuto) return;
+    // Only if it's your turn and not in modal flows
+    if(G.rolled!==null || G.raid || G.shopVisit || G.boss?.active) return;
+
+    const t = setTimeout(async ()=>{
+      await doSmartTurnOnce();
+    }, 180);
+    return ()=>clearTimeout(t);
+  }, [G?.turn, autoAll, G?.rolled, G?.raid, G?.shopVisit, G?.boss?.active]);
+
+  async function doSmartTurnOnce(){
+    const you = me();
+    // heal if low using inventory
+    if(you.hp/you.maxHP < 0.45){
+      const salve = you.inv.find(i=>i.id==='salve');
+      if(salve){ salve.use(ctx, you.id); ctx.consumeItem(you.id, salve.uid); ctx.log(`🤖 ${you.name} uses Salve.`); await sleep(160); }
+      else if(you.gold>=3){ buy(you.id, ItemPool.find(i=>i.id==='salve')); await sleep(120); }
+    }
+    // archers try to ready ranged pressure (uses in-battle)
+    // roll
+    roll(); await sleep(200);
+    // if shop visit pops, auto-buy priorities then close
+    if(ctx.get().shopVisit?.playerId===you.id){
+      const g = ctx.get(); const meNow = g.roster.find(p=>p.id===you.id);
+      // priorities: heal < aegis < bomb
+      if(meNow.gold>=3 && meNow.hp/meNow.maxHP<0.75) buy(meNow.id, ItemPool.find(i=>i.id==='salve'));
+      if(meNow.gold>=7 && meNow.shield<4) buy(meNow.id, ItemPool.find(i=>i.id==='aegis'));
+      if(meNow.gold>=9) buy(meNow.id, ItemPool.find(i=>i.id==='bomb'));
+      // leave shop
+      setG(x=>({...x, shopVisit:null}));
+      await sleep(120);
+    }
+    // if raid pops, auto-watch; just wait until ends
+    while(ctx.get()?.raid){ await sleep(120); }
+    // sometimes draw chaos
+    const me2 = me();
+    if(me2.gold>=2 && Math.random()<0.3) drawChaos(me2.id);
+    // portal?
+    if(ctx.get().portalOpen && me2.laps>=settings.lapTarget){
+      enterPortal(); await sleep(150);
+      while(ctx.get().boss?.active){ bossAttack(); await sleep(150); }
+    }
+    // end
+    endTurn();
+  }
+  function sleep(ms){ return new Promise(r=>setTimeout(r, ms)); }
+
+  /* ---------------- UI ---------------- */
+  if(!G && stage!=='play'){
+    return (
+      <div className="max-w-6xl mx-auto p-4 md:p-8">
+        <Header eclipse={null} onRules={()=>setShowRules(true)} onReset={reset} autoAll={false} setAutoAll={()=>{}}/>
+        {stage==='title' && <Title settings={settings} setSettings={setSettings} onContinue={()=>setStage('lobby')}/>}
+        {stage==='lobby' && <Lobby players={players} setPlayers={setPlayers} onStart={startGame}/>}
+        {showRules && <RulesModal onClose={()=>setShowRules(false)}/>}
+      </div>
+    );
+  }
+  if(!G) return null;
+
+  const winner = G.winner || null;
+
+  return (
+    <div className="max-w-6xl mx-auto p-4 md:p-8">
+      <Header eclipse={G.eclipse} onRules={()=>setShowRules(true)} onReset={reset}
+              autoAll={autoAll} setAutoAll={setAutoAll}/>
+      <main className="grid md:grid-cols-3 gap-4">
+        <section className="md:col-span-2 space-y-4">
+          <Board roster={G.roster} monsters={G.monsters}/>
+          <TurnPanel
+            G={G}
+            onRoll={roll}
+            onAutoOnce={doSmartTurnOnce}
+            onEnd={endTurn}
+            onChaos={()=>drawChaos(me().id)}
+            onBuy={(it)=>buy(me().id, it)}
+            onUseItem={(uid)=>{
+              const you = me(); const it = you.inv.find(i=>i.uid===uid);
+              if(!it) return; it.use(ctx, you.id); ctx.consumeItem(you.id, uid);
+            }}
+            enterPortal={enterPortal}
+            shop={shopList}
+            settings={settings}
+            toggleAuto={(id)=> setG(g=>({...g, roster:g.roster.map(p=>p.id===id?{...p, auto:!p.auto}:p)}))}
+          />
+        </section>
+        <aside className="space-y-4">
+          <RosterCard G={G} toggleAuto={(id)=> setG(g=>({...g, roster:g.roster.map(p=>p.id===id?{...p, auto:!p.auto}:p)}))}/>
+          <LogCard log={G.log}/>
+          {G.raid && <RaidModal G={G} onClose={()=>setG(g=>({...g, raid:null}))}/>}
+          {G.shopVisit && <ShopModal G={G} onClose={()=>setG(g=>({...g, shopVisit:null}))} onBuy={buy}/>}
+          {G.boss?.active && <BossModal G={G} onAttack={bossAttack} onClose={()=>setG(g=>({...g, boss:{...g.boss, active:false}}))}/>}
+          {winner && <div className="p-4 rounded-2xl bg-emerald-600/20 border border-emerald-400/40"><p className="text-xl font-semibold">🏆 {winner.name} wins!</p></div>}
+        </aside>
+      </main>
+      {showRules && <RulesModal onClose={()=>setShowRules(false)}/>}
+    </div>
+  );
+
+  /* ---------- Components ---------- */
+  function Header({ onReset, onRules, eclipse, autoAll, setAutoAll }){
+    return (
+      <header className="flex items-center justify-between gap-4 mb-6">
+        <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight">
+          <span className="text-violet-400">Castles</span> & <span className="text-emerald-400">Chaos</span>
+        </h1>
+        <div className="flex items-center gap-3">
+          {eclipse && (
+            <div className="flex items-center gap-2 text-sm">
+              <span>{Eclipse[eclipse.level].emoji}</span>
+              <span className="opacity-80">{Eclipse[eclipse.level].name}</span>
+              <div className="w-28 h-2 bg-slate-800 rounded overflow-hidden border border-slate-700">
+                <div className="h-full bg-violet-600" style={{width:`${pct(eclipse.roundsInPhase,eclipse.roundsPerPhase)}%`}}/>
+              </div>
+            </div>
+          )}
+          <button onClick={()=>setAutoAll(a=>!a)} className={`px-3 py-2 rounded-xl border ${autoAll?'bg-emerald-700 border-emerald-500':'bg-slate-800 border-slate-700 hover:bg-slate-700'}`}>{autoAll?'Auto All: ON':'Auto All: OFF'}</button>
+          <button onClick={onRules} className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700">Rules</button>
+          <button onClick={onReset} className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700">Exit</button>
+        </div>
+      </header>
+    );
+  }
+
+  function Title({ settings, setSettings, onContinue }){
+    return (
+      <div className="flex flex-col md:flex-row items-start gap-6">
+        <div className="flex-1 p-4 rounded-2xl bg-purple-900/60 border border-purple-800">
+          <h2 className="text-xl font-semibold mb-2">Eclipse Run: Party vs Monsters</h2>
+          <p className="text-slate-200">Watch heroes auto-battle through a living board, shop at the gate, and face the boss.</p>
+        </div>
+        <div className="w-full md:w-96 p-4 rounded-2xl bg-purple-900/60 border border-purple-800">
+          <h3 className="font-semibold mb-2">Victory Mode</h3>
+          <label className="flex items-center gap-2 text-sm mb-2">
+            <input type="radio" name="victory" checked={settings.victory==='portal'} onChange={()=>setSettings(s=>({...s, victory:'portal'}))}/> Portal → Boss (recommended)
+          </label>
+          <label className="flex items-center gap-2 text-sm mb-2">
+            <input type="radio" name="victory" checked={settings.victory==='gold'} onChange={()=>setSettings(s=>({...s, victory:'gold'}))}/> First to
+            <input type="number" min="18" max="60" value={settings.crownGold}
+                   onChange={e=>setSettings(s=>({...s, crownGold:Number(e.target.value)||28}))}
+                   className="w-16 bg-purple-800 border border-purple-700 rounded px-2 py-1 ml-1"/> gold
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="radio" name="victory" checked={settings.victory==='laps'} onChange={()=>setSettings(s=>({...s, victory:'laps'}))}/> First to
+            <input type="number" min="6" max="12" value={settings.lapTarget}
+                   onChange={e=>setSettings(s=>({...s, lapTarget:Number(e.target.value)||8}))}
+                   className="w-16 bg-purple-800 border border-purple-700 rounded px-2 py-1 ml-1"/> laps
+          </label>
+          <button onClick={onContinue} className="mt-4 w-full px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-semibold">Continue → Lobby</button>
+        </div>
+      </div>
+    );
+  }
+
+  function Lobby({ players, setPlayers, onStart }){
+    function add(){ if(players.length>=4) return; setPlayers([...players, {id:Date.now(), name:`Player ${players.length+1}`, cls:'Warrior', auto:false}]); }
+    function remove(id){ if(players.length>2) setPlayers(players.filter(p=>p.id!==id)); }
+    function rename(id,name){ setPlayers(players.map(p=>p.id===id?{...p,name}:p)); }
+    function setClass(id,cls){ setPlayers(players.map(p=>p.id===id?{...p,cls}:p)); }
+    function toggleAuto(id){ setPlayers(players.map(p=>p.id===id?{...p,auto:!p.auto}:p)); }
+    return (
+      <div className="grid gap-4 md:grid-cols-2 mt-6">
+        <div className="p-4 rounded-2xl bg-purple-900/60 border border-purple-800">
+          <h2 className="text-lg font-semibold mb-2">Players</h2>
+          <div className="space-y-2">
+            {players.map(p=>(
+              <div key={p.id} className="grid grid-cols-12 gap-2 items-center">
+                <input value={p.name} onChange={e=>rename(p.id,e.target.value)}
+                       className="col-span-6 bg-purple-800 rounded px-3 py-2 outline-none border border-purple-700 focus:border-emerald-500"/>
+                <select value={p.cls} onChange={e=>setClass(p.id,e.target.value)}
+                        className="col-span-4 bg-purple-800 border border-purple-700 rounded px-2 py-2">
+                  {classList.map(c=><option key={c}>{c}</option>)}
+                </select>
+                <button onClick={()=>toggleAuto(p.id)} className={`col-span-1 px-2 py-2 rounded ${p.auto?'bg-emerald-700':'bg-purple-800 hover:bg-purple-700'}`} title="Toggle AI">🤖</button>
+                <button onClick={()=>remove(p.id)} className="col-span-1 px-2 py-2 rounded bg-purple-800 hover:bg-purple-700">−</button>
+              </div>
+            ))}
+          </div>
+          <div className="mt-3 flex gap-2">
+            <button onClick={add} className="px-3 py-2 rounded-xl bg-purple-800 hover:bg-purple-700">Add Player</button>
+          </div>
+        </div>
+        <div className="p-4 rounded-2xl bg-purple-900/60 border border-purple-800">
+          <h2 className="text-lg font-semibold mb-2">How to Play</h2>
+          <ol className="list-decimal list-inside space-y-1 text-slate-300 text-sm">
+            <li>Move around a circular track. Tile <b>0</b> is the <b>Shop</b> 🛒 — you’ll stop there on laps.</li>
+            <li>Monsters spawn and move with the moon phases; landing on one starts a <b>party battle</b>.</li>
+            <li>Use <b>🤖 Auto</b> per player (or <b>Auto All</b> up top) to watch the AI play smart.</li>
+            <li>Random items can drop after moves; the shop sells stronger versions.</li>
+            <li>Goal: reach {settings.lapTarget} laps to open the portal and defeat the Boss.</li>
+          </ol>
+          <button onClick={onStart} className="mt-4 w-full px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-semibold">Start Game</button>
+        </div>
+      </div>
+    );
+  }
+
+  function Board({ roster, monsters }){
+    const tiles = Array.from({length:TILES}, (_,i)=>i);
+    const step = (2*Math.PI)/TILES, base=-Math.PI/2;
+    const polar = (a,r)=>({x:50 + r*Math.cos(a), y:50 + r*Math.sin(a)});
+    const tileCenter = i => polar(base + i*step, 42);
+    return (
+      <div className="mb-4 p-4 rounded-2xl bg-purple-900/60 border border-purple-800">
+        <h2 className="text-lg font-semibold mb-3">Board</h2>
+        <div className="board-ring">
+          <div className="board-bg"></div>
+          <div className="board-track"></div>
+
+          {tiles.map(i=>{
+            const c=tileCenter(i); const t=TRAPS[i];
+            return (
+              <div key={i} className="tile-dot" data-trap={!!t}
+                   style={{left:`${c.x}%`, top:`${c.y}%`}} title={t? t.name : 'Plain'}>
+                <span className="tile-idx">{i}</span>{t? t.icon : '·'}
+              </div>
+            );
+          })}
+
+          {/* Shop marker at 0 */}
+          {(() => { const c = tileCenter(SHOP_TILE); return <div className="shop" style={{left:`${c.x}%`, top:`${c.y}%`}} title="Shop">🛒</div>; })()}
+
+          {/* Monsters */}
+          {monsters.map(m=>{ const c=tileCenter(m.pos); return <div key={m.id} className="monster" style={{left:`${c.x}%`, top:`${c.y}%`}} title={`${m.emoji} ${m.name} (HP ${m.hp})`}>{m.emoji}</div>; })}
+
+          {/* Players */}
+          {roster.filter(p=>p.alive).map((p,pi)=>{
+            const pos = polar(base + p.pos*step, 42 + (pi*3));
+            return <div key={p.id} className={`token p${pi+1}`} style={{left:`${pos.x}%`, top:`${pos.y}%`}} title={`${p.name} (${p.cls}) — ${p.pos}`}>{p.name.split(' ').map(w=>w[0]).join('').slice(0,3).toUpperCase()}</div>;
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  function TurnPanel({ G, onRoll, onAutoOnce, onEnd, onChaos, onBuy, onUseItem, enterPortal, shop, settings, toggleAuto }){
+    const cur = G.roster[G.turn % G.roster.length];
+    return (
+      <div className="p-4 rounded-2xl bg-purple-900/60 border border-purple-800">
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="text-lg font-semibold">Round {G.round} • Turn: <span className="text-emerald-400">{cur.name}</span> <span className="opacity-70">({cur.cls})</span></h2>
+          <div className="flex items-center gap-2">
+            <button onClick={()=>toggleAuto(cur.id)} className={`px-2 py-1 rounded-lg border text-sm ${cur.auto?'bg-emerald-700 border-emerald-500':'bg-slate-800 border-slate-700 hover:bg-slate-700'}`}>🤖 {cur.auto?'AI: ON':'AI: OFF'}</button>
+            <button onClick={onAutoOnce} className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm">⚡ Auto Once</button>
+            {G.rolled!==null && <span className="px-2 py-1 rounded-lg bg-purple-800 border border-purple-700 text-sm">Roll: {G.rolled}</span>}
+          </div>
+        </div>
+
+        <div className="grid lg:grid-cols-3 gap-4">
+          <div className="space-y-2">
+            <Action onClick={onRoll} disabled={G.rolled!==null || cur.auto || G.raid || G.shopVisit}>🎲 Roll</Action>
+            <Action onClick={onChaos} disabled={cur.auto || G.raid || G.shopVisit}>🃏 Draw Chaos (2g)</Action>
+            <Action onClick={onEnd} disabled={cur.auto || G.raid || G.shopVisit}>⏭️ End Turn</Action>
+            {G.portalOpen && cur.laps>=settings.lapTarget && <Action onClick={enterPortal} disabled={cur.auto || G.raid}>🌀 Enter Portal (Boss)</Action>}
+          </div>
+
+          <div className="space-y-2">
+            <h3 className="font-semibold">{cur.name} — Stats</h3>
+            <Bar label="HP" value={cur.hp} max={cur.maxHP} color="bg-rose-500"/>
+            <div className="flex items-center gap-3 text-sm">
+              <span>Gold <b>{cur.gold}</b></span>
+              {cur.shield>0 && <span>• 🛡️ <b>{cur.shield}</b></span>}
+              <span>• Laps <b>{cur.laps}</b></span>
+            </div>
+            <div>
+              <p className="text-sm text-slate-300">Inventory (tap to use)</p>
+              <div className="flex flex-wrap gap-2 mt-1">
+                {cur.inv.length===0 && <span className="text-xs text-slate-500">Empty</span>}
+                {cur.inv.map(it=>(
+                  <button key={it.uid} onClick={()=>onUseItem(it.uid)} className="px-2 py-1 rounded-lg bg-purple-800 border border-purple-700 hover:border-emerald-500 text-xs" title={it.text}>{it.name}</button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <h3 className="font-semibold mb-2">Shop (tile 0)</h3>
+            <div className="grid grid-cols-1 gap-2">
+              {shop.map(it=>(
+                <button key={it.id} onClick={()=>onBuy(it)} className="text-left p-3 rounded-xl bg-purple-800 border border-purple-700 hover:border-emerald-500">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold">{it.name}</span>
+                    <span className="text-xs opacity-70">{it.cost}g</span>
+                  </div>
+                  <p className="text-sm text-slate-300">{it.text}</p>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  function Action({children,onClick,disabled}){ return <button onClick={onClick} disabled={disabled} className={`w-full px-3 py-2 rounded-xl font-semibold border ${disabled?'bg-purple-900 border-purple-900 opacity-50 cursor-not-allowed':'bg-emerald-600 hover:bg-emerald-500 border-emerald-500'}`}>{children}</button>; }
+  function Bar({label,value,max,color}){ const p = Math.round((value/max)*100); return (<div className="pop"><div className="flex items-center justify-between text-sm"><span>{label}</span><span>{value}/{max}</span></div><div className="w-full h-3 bg-purple-800 rounded-lg overflow-hidden border border-purple-700"><div className={`h-full ${color} pulse`} style={{width:p+'%'}}/></div></div>); }
+
+  function RosterCard({ G, toggleAuto }){
+    return (
+      <div className="p-4 rounded-2xl bg-purple-900/60 border border-purple-800">
+        <h3 className="font-semibold mb-2">Players</h3>
+        <div className="space-y-2">
+          {G.roster.map((p,i)=>(
+            <div key={p.id} className={`flex items-center justify-between p-2 rounded-xl border ${i===(G.turn%G.roster.length)?'border-emerald-500 bg-emerald-600/10':'border-purple-800 bg-purple-900'}`}>
+              <div>
+                <div className="font-semibold">{p.name} {p.alive?'':'💀'} <span className="opacity-70">({p.cls})</span></div>
+                <div className="text-xs text-slate-300">Pos {p.pos} • Laps {p.laps} • HP {p.hp}/{p.maxHP} • {p.gold}g</div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button onClick={()=>toggleAuto(p.id)} className={`text-xs px-2 py-1 rounded-lg border ${p.auto?'bg-emerald-700 border-emerald-500':'bg-purple-950 border-purple-800'}`}>🤖 {p.auto?'ON':'OFF'}</button>
+                <div className="text-xs px-2 py-1 rounded-lg bg-purple-950 border border-purple-800">
+                  {p.name.split(' ').map(w=>w[0]).join('').slice(0,3).toUpperCase()}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+  function LogCard({ log }){
+    return (
+      <div className="p-4 rounded-2xl bg-purple-900/60 border border-purple-800 max-h-72 overflow-auto">
+        <h3 className="font-semibold mb-2">Log</h3>
+        <ul className="space-y-1 text-sm text-slate-200">
+          {log.map((l,idx)=><li key={idx}>• {l}</li>)}
+        </ul>
+      </div>
+    );
+  }
+
+  function ShopModal({ G, onClose, onBuy }){
+    const pid = G.shopVisit.playerId;
+    const me = G.roster.find(p=>p.id===pid);
+    // If player is AI or Auto All, buy smart then close immediately
+    React.useEffect(()=>{
+      const isAuto = me.auto || autoAll;
+      if(!isAuto) return;
+      // priorities: heal → shield → bomb
+      if(me.gold>=3 && me.hp/me.maxHP<0.85) onBuy(pid, ItemPool.find(i=>i.id==='salve'));
+      if(me.gold>=7 && me.shield<6) onBuy(pid, ItemPool.find(i=>i.id==='aegis'));
+      if(me.gold>=9) onBuy(pid, ItemPool.find(i=>i.id==='bomb'));
+      setTimeout(()=> onClose(), 50);
+    // eslint-disable-next-line
+    }, []);
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div className="absolute inset-0 bg-black/60" onClick={onClose}/>
+        <div className="relative w-full max-w-2xl p-6 rounded-2xl bg-slate-900 border border-slate-800">
+          <h2 className="text-xl font-bold mb-2">🛒 Shop — {me.name} ({me.gold}g)</h2>
+          <div className="grid sm:grid-cols-2 gap-2">
+            {ItemPool.map(it=>(
+              <button key={it.id} onClick={()=>onBuy(pid,it)} className="text-left p-3 rounded-xl bg-purple-800 border border-purple-700 hover:border-emerald-500">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold">{it.name}</span>
+                  <span className="text-xs opacity-70">{it.cost}g</span>
+                </div>
+                <p className="text-sm text-slate-300">{it.text}</p>
+              </button>
+            ))}
+          </div>
+          <div className="mt-3 text-right">
+            <button onClick={onClose} className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-semibold">Leave Shop</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  function RaidModal({ G, onClose }){
+    const R = G.raid;
+    const party = G.roster.filter(p=>R.party.includes(p.id));
+    const moon = Eclipse[G.eclipse.level];
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div className="absolute inset-0" style={{background: 'rgba(0,0,0,0.75)'}} onClick={onClose}/>
+        <div className="relative w-full max-w-3xl p-6 rounded-2xl border"
+             style={{background: 'linear-gradient(180deg, rgba(8,10,24,0.98), rgba(10,12,30,0.95))', borderColor:'#2b2b46', boxShadow:'0 0 80px rgba(147,51,234,.25) inset'}}>
+          <div className="flex items-center justify-between">
+            <h2 className="text-xl font-bold mb-2">{moon.emoji} {moon.name} — {R.monsterEmoji} {R.monsterName}</h2>
+            <span className="text-xs opacity-70">Speed: fast auto</span>
+          </div>
+          <div className="grid sm:grid-cols-2 gap-4">
+            <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700">
+              <div className="font-semibold mb-1">Monster</div>
+              <Bar label={`${R.monsterEmoji} ${R.monsterName}`} value={R.monsterHP} max={R.monsterMax} color="bg-rose-500"/>
+              <div className="text-xs text-slate-300 mt-1">Damage {Math.max(1, R.monsterDmg - (R.debuff||0))}{R.debuff?` (−${R.debuff})`:''}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700">
+              <div className="font-semibold mb-1">Party</div>
+              <div className="space-y-2">
+                {party.map(p=>(
+                  <div key={p.id}>
+                    <div className="flex items-center justify-between text-sm">
+                      <span>{p.name} ({p.cls})</span>
+                      <span>{R.partyHP[p.id]}/{R.partyMax[p.id]}</span>
+                    </div>
+                    <div className="w-full h-3 bg-purple-800 rounded-lg overflow-hidden border border-purple-700">
+                      <div className="h-full bg-emerald-500 pulse" style={{width: Math.round((R.partyHP[p.id]/R.partyMax[p.id])*100)+'%'}}/>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-3 p-3 rounded-xl bg-slate-800/60 border border-slate-700 max-h-48 overflow-auto">
+            <div className="font-semibold mb-1">Combat Log</div>
+            <ul className="space-y-1 text-slate-200 text-sm">
+              {R.log.slice(-12).map((l,i)=><li key={i}>• {l}</li>)}
+            </ul>
+          </div>
+
+          {/* little floaters */}
+          <div className="absolute inset-x-0 top-6 pointer-events-none">
+            <div className="flex flex-col items-center gap-1">
+              {R.flashes.slice(-4).map((f,i)=><span key={i} className="text-sm pop">{f.text}</span>)}
+            </div>
+          </div>
+
+          <div className="mt-4 text-right">
+            <button onClick={onClose} className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700">Close</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  function BossModal({ G, onAttack, onClose }){
+    const you = G.roster.find(p=>p.id===G.boss.playerId);
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div className="absolute inset-0 bg-black/70" onClick={onClose}/>
+        <div className="relative w-full max-w-xl p-6 rounded-2xl bg-slate-900 border border-slate-800">
+          <h2 className="text-xl font-bold mb-2">⚔️ Boss Battle</h2>
+          <div className="grid grid-cols-2 gap-4 text-sm">
+            <div className="p-3 rounded-xl bg-slate-800 border border-slate-700">
+              <div className="font-semibold">You: {you.name} ({you.cls})</div>
+              <Bar label="HP" value={G.boss.playerHP} max={you.maxHP} color="bg-emerald-500"/>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-800 border border-slate-700">
+              <div className="font-semibold">Boss (E{G.eclipse.level+1})</div>
+              <Bar label="HP" value={G.boss.bossHP} max={26+6*G.eclipse.level} color="bg-rose-500"/>
+            </div>
+          </div>
+          <div className="mt-3 p-3 rounded-xl bg-slate-800 border border-slate-700 max-h-44 overflow-auto">
+            <div className="font-semibold mb-1">Combat Log</div>
+            <ul className="space-y-1 text-slate-200 text-sm">
+              {G.boss.log.map((l,i)=><li key={i}>• {l}</li>)}
+            </ul>
+          </div>
+          <div className="mt-4 flex gap-2 justify-end">
+            <button onClick={onAttack} className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-semibold">Attack</button>
+            <button onClick={onClose} className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700">Close</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  function RulesModal({ onClose }){
+    React.useEffect(()=>{ document.body.classList.add('modal-open'); return ()=>document.body.classList.remove('modal-open'); },[]);
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div className="absolute inset-0 bg-black/60" onClick={onClose}/>
+        <div className="relative w-full max-w-2xl p-6 rounded-2xl bg-purple-900 border border-purple-800">
+          <h2 className="text-xl font-bold text-emerald-400 mb-2">Rules & Credits</h2>
+          <div className="space-y-3 text-sm text-slate-200">
+            <p><b>Name:</b> Castles & Chaos — Eclipse Run</p>
+            <p><b>Purpose:</b> Auto-battling board game with shop tile, random loot, moon-phase monsters, and a portal boss.</p>
+            <p><b>How to Use:</b> Lobby → pick classes → Start. On your turn: Roll (or ↯ Auto Once / 🤖 toggle). Landing on a monster opens a fast party battle you can watch. Shop at tile 0 each lap. Random items drop while adventuring. Reach laps target → Enter Portal → beat Boss.</p>
+            <hr className="border-purple-700"/>
+            <p className="font-semibold">AI Employees</p>
+            <ul className="list-disc list-inside">
+              <li><b>Systems Engineer Bot:</b> turns, shop tile, monsters spawn/move, group battles, boss.</li>
+              <li><b>UX Engineer Bot:</b> circular board, markers, modals, HP theatrics.</li>
+              <li><b>Game Designer Bot:</b> items, random drops, HP/economy tuning, moon-phase scaling.</li>
+            </ul>
+          </div>
+          <div className="mt-4 text-right">
+            <button onClick={onClose} className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-semibold">Close</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
+
+/* Mount */
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
